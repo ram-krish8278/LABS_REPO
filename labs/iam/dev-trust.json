@@ -4,14 +4,14 @@
     {
       "Effect": "Allow",
       "Principal": {
-        "Federated": "arn:aws:iam::<AWS_ACCOUNT_ID>:oidc-provider/token.actions.githubusercontent.com"
+        "Federated": "arn:aws:iam::887720497830:oidc-provider/token.actions.githubusercontent.com"
       },
       "Action": "sts:AssumeRoleWithWebIdentity",
       "Condition": {
         "StringEquals": {
           "token.actions.githubusercontent.com:sub": [
-            "repo:<GITHUB_OWNER>/<GITHUB_REPO>:environment:day4-dev",
-            "repo:<GITHUB_OWNER>@<GITHUB_OWNER_ID>/<GITHUB_REPO>@<GITHUB_REPO_ID>:environment:day4-dev"
+            "repo:https://github.com/ram-krish8278/LABS_REPO.git:environment:day4-plan",
+            "repo:ram-krish8278@365864216/https://github.com/ram-krish8278/LABS_REPO.git@365864216:environment:day4-plan"
           ],
           "token.actions.githubusercontent.com:aud": "sts.amazonaws.com"
         }
