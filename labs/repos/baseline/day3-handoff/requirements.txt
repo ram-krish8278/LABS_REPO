@@ -1,3 +1,0 @@
-diffsync==2.2.3
-dnspython==2.9.2
-pynetbox==7.9.0
