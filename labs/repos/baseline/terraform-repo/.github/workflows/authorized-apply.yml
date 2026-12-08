@@ -1,0 +1,67 @@
+name: Terraform deploy on main
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '*.tf'
+      - '.terraform.lock.hcl'
+      - 'ipam.auto.tfvars.json'
+      - 'modules/**'
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: day4-netbox-data
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment: day4-apply
+    env:
+      NETBOX_SERVER_URL: ${{ vars.NETBOX_SERVER_URL }}
+      NETBOX_API_TOKEN: ${{ secrets.NETBOX_API_TOKEN }}
+      TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+      AWS_REGION: ${{ vars.AWS_REGION }}
+    steps:
+      - name: Report missing AWS role ARN
+        if: ${{ vars.AWS_ROLE_ARN == '' }}
+        run: |
+          echo "::error::Missing AWS_ROLE_ARN in GitHub environment day4-apply. Add the IAM role ARN under Environment variables."
+          exit 1
+
+      - name: Check out the merged revision
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+
+      - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd
+        with:
+          terraform_version: 1.13.4
+          terraform_wrapper: false
+
+      - name: Assume the AWS apply role
+        uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Initialize S3
+        run: |
+          terraform init -input=false -lockfile=readonly \
+            -backend-config="bucket=$TF_STATE_BUCKET" \
+            -backend-config="region=$AWS_REGION"
+
+      - name: Plan the merged change
+        run: terraform plan -input=false -lock-timeout=60s -out="$RUNNER_TEMP/day4.tfplan"
+
+      - name: Apply that plan
+        run: terraform apply -input=false -lock-timeout=60s "$RUNNER_TEMP/day4.tfplan"
+
+      - name: Verify no changes remain
+        run: |
+          terraform plan -input=false -lock-timeout=60s -detailed-exitcode
+          echo 'Fresh plan: no changes' >> "$GITHUB_STEP_SUMMARY"

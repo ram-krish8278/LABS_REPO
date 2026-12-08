@@ -1,0 +1,147 @@
+name: Terraform PR preview
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+
+jobs:
+  preview:
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    environment: day4-plan
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      plan: ${{ steps.output.outputs.plan }}
+    env:
+      NETBOX_SERVER_URL: ${{ vars.NETBOX_SERVER_URL }}
+      NETBOX_API_TOKEN: ${{ secrets.NETBOX_API_TOKEN }}
+      TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+      AWS_REGION: ${{ vars.AWS_REGION }}
+    steps:
+      - name: Report missing AWS role ARN
+        if: ${{ vars.AWS_ROLE_ARN == '' }}
+        run: |
+          echo "::error::Missing AWS_ROLE_ARN in GitHub environment day4-plan. Add the IAM role ARN under Environment variables."
+          exit 1
+
+      - name: Check out the PR
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+
+      - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd
+        with:
+          terraform_version: 1.13.4
+          terraform_wrapper: false
+
+      - name: Check Terraform formatting
+        run: terraform fmt -check -recursive
+
+      - name: Assume the AWS plan role
+        uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Initialize S3
+        run: |
+          terraform init -input=false -lockfile=readonly \
+            -backend-config="bucket=$TF_STATE_BUCKET" \
+            -backend-config="region=$AWS_REGION"
+
+      - name: Validate Terraform
+        run: terraform validate
+
+      - name: Plan the proposed IPAM changes
+        shell: bash
+        run: |
+          terraform plan -input=false -lock-timeout=60s -no-color 2>&1 |
+            tee "$RUNNER_TEMP/pr-plan.txt"
+
+      - name: Collect Terraform plan output
+        id: output
+        if: always() && !cancelled()
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3
+        with:
+          script: |
+            const { existsSync, readFileSync } = require('node:fs');
+            const { join } = require('node:path');
+            const path = join(process.env.RUNNER_TEMP, 'pr-plan.txt');
+            if (!existsSync(path)) return;
+
+            let plan = readFileSync(path, 'utf8');
+            // GitHub's log masking does not apply to issue comments.
+            for (const name of ['NETBOX_API_TOKEN', 'AWS_ACCESS_KEY_ID', 'AWS_SECRET_ACCESS_KEY', 'AWS_SESSION_TOKEN']) {
+              const value = process.env[name];
+              if (value) plan = plan.split(value).join('[redacted]');
+            }
+            if (plan.length > 18000) {
+              plan = plan.slice(0, 13000) + '\n\n[Output shortened. See the plan step in Actions.]\n\n' + plan.slice(-5000);
+            }
+            core.setOutput('plan', plan.trimEnd());
+
+  comment:
+    needs: preview
+    if: always() && !cancelled() && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+      statuses: write
+    steps:
+      - name: Post the Terraform output
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3
+        env:
+          PREVIEW_RESULT: ${{ needs.preview.result }}
+          PLAN_OUTPUT: ${{ needs.preview.outputs.plan }}
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const { number, head, base } = context.payload.pull_request;
+            const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number: number });
+            if (pr.state !== 'open' || pr.head.sha !== head.sha || pr.base.sha !== base.sha) {
+              core.notice('Skipped a result for an earlier PR revision.');
+              return;
+            }
+
+            const plan = process.env.PLAN_OUTPUT;
+            const success = process.env.PREVIEW_RESULT === 'success' && Boolean(plan);
+            const fenceLength = Math.max(3, ...(plan?.match(/`+/g) ?? []).map(run => run.length + 1));
+            const fence = '`'.repeat(fenceLength);
+            const detail = plan
+              ? [fence + 'text', plan, fence].join('\n')
+              : 'The preview failed before Terraform returned a plan.';
+            const runUrl = `${process.env.GITHUB_SERVER_URL}/${owner}/${repo}/actions/runs/${context.runId}`;
+            const marker = '<!-- day4-live-pr-plan-bot -->';
+            const body = [
+              marker,
+              success ? '## Terraform PR preview' : '## Terraform PR preview failed',
+              '',
+              `Candidate \`${head.sha}\` against \`${base.sha}\`.`,
+              '',
+              detail,
+              '',
+              `[Open workflow run](${runUrl})`,
+            ].join('\n');
+
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              owner, repo, issue_number: number
+            });
+            const prior = comments.find(c =>
+              c.user?.login === 'github-actions[bot]' && c.body?.startsWith(marker));
+            if (prior) {
+              await github.rest.issues.updateComment({ owner, repo, comment_id: prior.id, body });
+            } else {
+              await github.rest.issues.createComment({ owner, repo, issue_number: number, body });
+            }
+            await github.rest.repos.createCommitStatus({
+              owner, repo, sha: head.sha,
+              state: success ? 'success' : 'failure',
+              context: 'day4/live-pr-plan',
+              target_url: runUrl
+            });
